@@ -4,6 +4,7 @@ import { getMe, getTeamRanking, getTeams, getUserRanking, signUrls } from '@/lib
 import { shade, tint } from '@/lib/team-color'
 import type { Period } from '@/lib/types'
 import { Avatar } from '@/components/avatar'
+import { LiveCount, RankingLive } from './live'
 
 export const metadata = { title: 'ランキング｜おもちつみあげ' }
 
@@ -54,6 +55,7 @@ export default async function RankingPage({ searchParams }: { searchParams: Prom
         </div>
       </header>
       {tab === 'team' ? <TeamTab period={period} /> : <PersonTab period={period} meId={me.id} />}
+      <RankingLive />
     </main>
   )
 }
@@ -94,7 +96,7 @@ async function TeamTab({ period }: { period: Period }) {
                   <div className="-mt-[5px] h-3 w-24 rounded" style={{ background: t.color }} />
                 </div>
                 <span className="font-maru text-[30px] leading-none font-black">
-                  {t.total}
+                  <LiveCount value={t.total} />
                   <span className="ml-0.5 text-[13px]">こ</span>
                 </span>
                 <span className="text-[13px] font-bold" style={{ color: t.color }}>{t.name}</span>
@@ -164,7 +166,7 @@ async function PersonTab({ period, meId }: { period: Period; meId: string }) {
                 <span className="text-xs text-muted">{t?.name}</span>
               </div>
               <span className="font-maru text-lg font-black">
-                {p.total}
+                <LiveCount value={p.total} />
                 <span className="ml-0.5 text-xs">こ</span>
               </span>
             </div>
@@ -184,7 +186,7 @@ async function PersonTab({ period, meId }: { period: Period; meId: string }) {
             </span>
           </div>
           <span className="font-maru text-lg font-black">
-            {me.total}
+            <LiveCount value={me.total} />
             <span className="ml-0.5 text-xs">こ</span>
           </span>
         </div>
