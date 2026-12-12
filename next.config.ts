@@ -1,9 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  // 画面はすべてログイン中の参加者ごとに変わるので、Cache Components は使わない
   turbopack: {
     rules: {
       "*.css": {
