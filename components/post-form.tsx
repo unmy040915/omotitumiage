@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 import { useEffect, useRef, useState } from 'react'
 import { createPost } from '@/actions/posts'
 import { createClient } from '@/lib/supabase/client'
-import { checkImage, shrinkImage } from '@/lib/image'
+import { checkImage, ImageReadError, shrinkImage } from '@/lib/image'
 import { ERROR_MESSAGES, messageOf } from '@/lib/errors'
 import type { Team } from '@/lib/types'
 import { ErrorText } from './error-text'
@@ -15,10 +15,10 @@ export type PostTask = { id: number; title: string; difficulty: number; points: 
 
 export function PostForm({
   asSheet,
-  tasks,
+  tasks: initialTasks,
   meId,
   team,
-  outOfPeriod,
+  outOfPeriod: initialOutOfPeriod,
 }: {
   asSheet: boolean
   tasks: PostTask[]
@@ -27,32 +27,48 @@ export function PostForm({
   outOfPeriod: boolean
 }) {
   const router = useRouter()
-  const [picked, setPicked] = useState<number | null>(() => tasks.find((t) => !t.done)?.id ?? null)
+  // 送ったあとに「もう投稿ずみ」「削除された」とわかったタスクを画面に反映するため、手元に持つ
+  const [tasks, setTasks] = useState(initialTasks)
+  const [outOfPeriod, setOutOfPeriod] = useState(initialOutOfPeriod)
+  const [picked, setPicked] = useState<number | null>(() => initialTasks.find((t) => !t.done)?.id ?? null)
   const [body, setBody] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(outOfPeriod ? ERROR_MESSAGES.OUT_OF_PERIOD : null)
+  const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const sending = useRef(false)
+  const dialogRef = useRef<HTMLElement>(null)
   const task = tasks.find((t) => t.id === picked && !t.done)
+  const allDone = tasks.length > 0 && tasks.every((t) => t.done)
+  const dirty = body.trim().length > 0 || !!file
 
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview) }, [preview])
 
   function close() {
+    // 送信中は閉じない（アップロードの途中で消えると、写真だけ残ってしまう）
+    if (sending.current) return
+    if (dirty && !window.confirm('書いた内容は消えます。閉じますか？')) return
     if (asSheet) router.back()
     else router.push('/')
   }
+  const closeRef = useRef(close)
+  useEffect(() => {
+    closeRef.current = close
+  })
 
   useEffect(() => {
     if (!asSheet) return
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && router.back()
+    // 開いたらシートにフォーカスを移す（キーボードや読み上げで操作できるように）
+    dialogRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && closeRef.current()
     window.addEventListener('keydown', onKey)
     document.body.style.overflow = 'hidden'
     return () => {
       window.removeEventListener('keydown', onKey)
       document.body.style.overflow = ''
     }
-  }, [asSheet, router])
+  }, [asSheet])
 
   function onPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0]
@@ -69,13 +85,29 @@ export function PostForm({
     setPreview(URL.createObjectURL(f))
   }
 
+  /** 失敗の理由に合わせて、画面の状態も直す */
+  function applyFailure(code: string, message: string) {
+    setError(message)
+    if (code === 'ALREADY_POSTED' && task) {
+      setTasks((list) => list.map((t) => (t.id === task.id ? { ...t, done: true } : t)))
+      setPicked(tasks.find((t) => !t.done && t.id !== task.id)?.id ?? null)
+    } else if (code === 'TASK_GONE' && task) {
+      setTasks((list) => list.filter((t) => t.id !== task.id))
+      setPicked(tasks.find((t) => !t.done && t.id !== task.id)?.id ?? null)
+    } else if (code === 'OUT_OF_PERIOD') {
+      setOutOfPeriod(true)
+    }
+  }
+
   async function submit() {
-    if (!task || busy) return
+    if (!task || sending.current) return
     const text = body.trim()
     if (text.length < 1 || text.length > 200) {
       setError(ERROR_MESSAGES.BODY_LENGTH)
       return
     }
+    // ref で二重送信を防ぐ（state は次の描画まで変わらないので、連打に間に合わない）
+    sending.current = true
     setBusy(true)
     setError(null)
     const supabase = createClient()
@@ -85,32 +117,50 @@ export function PostForm({
         const blob = await shrinkImage(file, { maxSide: 1280 })
         imagePath = `${meId}/${crypto.randomUUID()}.jpg`
         const { error: upErr } = await supabase.storage.from('post-images').upload(imagePath, blob, { contentType: 'image/jpeg' })
-        if (upErr) throw upErr
+        if (upErr) {
+          imagePath = null
+          throw upErr
+        }
       }
       const res = await createPost({ taskId: task.id, body: text, imagePath })
       if (!res.ok) {
-        if (imagePath) await supabase.storage.from('post-images').remove([imagePath])
-        setError(res.message)
+        if (imagePath) await supabase.storage.from('post-images').remove([imagePath]).catch(() => {})
+        applyFailure(res.code, res.message)
+        sending.current = false
         setBusy(false)
         return
       }
       router.replace(`/post/${res.data!.postId}/stacked`)
-    } catch {
+    } catch (e) {
       if (imagePath) await supabase.storage.from('post-images').remove([imagePath]).catch(() => {})
-      setError(messageOf('NETWORK'))
+      // 写真が読めなかったときは、写真の問題だと伝える
+      setError(e instanceof ImageReadError ? ERROR_MESSAGES.IMAGE_TYPE : messageOf('NETWORK'))
+      sending.current = false
       setBusy(false)
     }
   }
+
+  const buttonLabel = busy
+    ? 'つみあげ中…'
+    : outOfPeriod
+      ? '開催期間の外です'
+      : task
+        ? `おもちを +${task.points}こ つみあげる`
+        : allDone
+          ? '今日のタスクはぜんぶ投稿ずみです'
+          : 'タスクをえらんでください'
 
   const inner = (
     <>
       <header className="grid grid-cols-[1fr_auto_1fr] items-center px-3 pt-1 pb-2">
         {asSheet ? (
-          <button type="button" onClick={close} className="cursor-pointer justify-self-start border-0 bg-transparent px-2 py-3 text-[15px] font-bold text-azuki">
+          <button type="button" onClick={close} disabled={busy} className="cursor-pointer justify-self-start border-0 bg-transparent px-2 py-3 text-[15px] font-bold text-azuki disabled:opacity-40">
             キャンセル
           </button>
         ) : (
-          <Link href="/" className="justify-self-start px-2 py-3 text-[15px] font-bold text-azuki no-underline">キャンセル</Link>
+          <button type="button" onClick={close} disabled={busy} className="cursor-pointer justify-self-start border-0 bg-transparent px-2 py-3 text-[15px] font-bold text-azuki disabled:opacity-40">
+            キャンセル
+          </button>
         )}
         <h1 id="sheet-title" className="m-0 font-maru text-lg font-bold">投稿する</h1>
         <span />
@@ -134,7 +184,7 @@ export function PostForm({
                 key={t.id}
                 type="button"
                 onClick={() => !t.done && setPicked(t.id)}
-                disabled={t.done}
+                disabled={t.done || busy}
                 aria-pressed={sel}
                 className="flex min-h-[58px] cursor-pointer items-center gap-3 rounded-[18px] px-3.5 py-2.5 text-left text-ink disabled:cursor-default"
                 style={{
@@ -167,10 +217,11 @@ export function PostForm({
             maxLength={200}
             value={body}
             onChange={(e) => setBody(e.target.value)}
+            disabled={busy}
             placeholder="どうだった？ がんばったことを書いてみよう"
             className="box-border resize-none rounded-2xl border-[1.5px] border-line-2 bg-white px-3.5 py-3 text-[15px] leading-[1.7] text-ink"
           />
-          <span className="text-right text-xs text-muted" aria-live="polite">{body.length} / 200</span>
+          <span className="text-right text-xs text-muted">{body.length} / 200</span>
         </section>
 
         <section className="flex flex-col gap-2">
@@ -187,6 +238,7 @@ export function PostForm({
                 <button
                   type="button"
                   onClick={() => { setFile(null); setPreview(null) }}
+                  disabled={busy}
                   aria-label="写真をはずす"
                   className="absolute top-2 right-2 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border-0 bg-[rgba(42,36,32,0.7)] text-white"
                 >
@@ -199,6 +251,7 @@ export function PostForm({
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
+              disabled={busy}
               className="flex h-[88px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[18px] border-2 border-dashed border-line-2 bg-paper text-sm text-muted"
             >
               <IconPhoto />
@@ -206,12 +259,17 @@ export function PostForm({
             </button>
           )}
         </section>
-        <ErrorText>{error}</ErrorText>
       </div>
 
-      <div className="border-t-[1.5px] border-line bg-white px-5 pt-3" style={{ paddingBottom: 'max(26px, env(safe-area-inset-bottom))' }}>
+      {/* エラーはボタンのすぐ上に出す（スクロールの下に出すと、押しても何も起きないように見える） */}
+      <div
+        className={`flex flex-col gap-2.5 border-t-[1.5px] border-line bg-white px-5 pt-3 ${asSheet ? '' : 'sticky bottom-0'}`}
+        style={{ paddingBottom: 'max(26px, env(safe-area-inset-bottom))' }}
+      >
+        {outOfPeriod && !error && <ErrorText>{ERROR_MESSAGES.OUT_OF_PERIOD}</ErrorText>}
+        <ErrorText>{error}</ErrorText>
         <button type="button" onClick={submit} disabled={!task || busy || outOfPeriod} className="btn-primary h-14 w-full text-[17px]">
-          {busy ? 'つみあげ中…' : task ? `おもちを +${task.points}こ つみあげる` : 'タスクをえらんでください'}
+          {buttonLabel}
         </button>
       </div>
     </>
@@ -225,10 +283,12 @@ export function PostForm({
     <div className="fixed inset-0 z-40 mx-auto max-w-[480px]">
       <div className="dim absolute inset-0 bg-[rgba(42,36,32,0.45)]" onClick={close} aria-hidden="true" />
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="sheet-title"
-        className="sheet absolute inset-x-0 top-[52px] bottom-0 flex flex-col overflow-hidden rounded-t-[26px] bg-cream"
+        className="sheet absolute inset-x-0 top-[52px] bottom-0 flex flex-col overflow-hidden rounded-t-[26px] bg-cream outline-none"
       >
         <div className="flex justify-center pt-2" aria-hidden="true">
           <span className="h-[5px] w-[38px] rounded-full bg-line-2" />
