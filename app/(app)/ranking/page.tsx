@@ -66,7 +66,8 @@ async function TeamTab({ period }: { period: Period }) {
   ])
   const members = (id: number) => (profiles ?? []).filter((p) => p.team_id === id).length
   const max = Math.max(...ranking.map((t) => t.total), 0)
-  const height = (total: number) => (max <= 0 ? 1 : Math.max(1, Math.round((total / max) * 9)))
+  // 0こ（またはマイナス補正）のチームには、おもちを描かない。1こでもあれば最低1段は描く
+  const height = (total: number) => (total <= 0 || max <= 0 ? 0 : Math.max(1, Math.round((total / max) * 9)))
   // 表彰台の並び：2位・1位・3位
   const podium = ranking.length === 3 ? [ranking[1], ranking[0], ranking[2]] : ranking
 
@@ -123,18 +124,30 @@ async function TeamTab({ period }: { period: Period }) {
 
 async function PersonTab({ period, meId }: { period: Period; meId: string }) {
   const [rows, teams] = await Promise.all([getUserRanking(period), getTeams()])
-  const top = rows.filter((r) => r.rank <= 10)
+  // 0こ の人は同率でたくさん並んでしまうので、一覧には出さない（自分だけは下のバーに出す）
+  const top = rows.filter((r) => r.total > 0 && r.rank <= 10)
   const me = rows.find((r) => r.userId === meId)
-  const avatars = await signUrls('avatars', rows.map((r) => r.avatarPath))
-  const urlOf = new Map(rows.map((r, i) => [r.userId, avatars[i]]))
+  const meInTop = !!me && top.some((r) => r.userId === me.userId)
+  // 画像の URL は、画面に出す人の分だけ作る
+  const shown = me && !meInTop ? [...top, me] : top
+  const avatars = await signUrls('avatars', shown.map((r) => r.avatarPath))
+  const urlOf = new Map(shown.map((r, i) => [r.userId, avatars[i]]))
   const team = (id: number) => teams.find((t) => t.id === id)
-  const tenth = top.at(-1)
-  const meInTop = !!me && me.rank <= 10
+  // 10位以内に入るのに必要な数。10位までの枠が埋まっていなければ、1こつめば入れる
+  const last = top.at(-1)
+  const need = me && last && top.length >= 10 ? Math.max(1, last.total - me.total) : 1
 
   return (
     <>
       <div className="flex grow flex-col gap-1.5 px-5 pt-1 pb-[170px]">
         <p className="m-0 mb-1.5 text-xs text-muted">上位10位までと、あなたの順位を表示しています</p>
+        {top.length === 0 && (
+          <p className="m-0 rounded-2xl bg-sand px-4 py-6 text-center text-[13px] leading-[1.7] text-ink-2">
+            {period === 'day' ? '今日は' : period === 'week' ? '今週は' : ''}まだだれもおもちをつみあげていません。
+            <br />
+            いちばん乗りをめざそう！
+          </p>
+        )}
         {top.map((p) => {
           const t = team(p.teamId)
           const isMe = p.userId === meId
@@ -160,13 +173,14 @@ async function PersonTab({ period, meId }: { period: Period; meId: string }) {
       </div>
       {me && !meInTop && (
         <div className="fixed bottom-[92px] left-1/2 z-20 flex w-[calc(100%-24px)] max-w-[456px] -translate-x-1/2 items-center gap-3 rounded-[18px] border-2 border-azuki bg-[#FFF8EC] px-3.5 py-2.5">
-          <span className="w-7 text-center font-maru text-lg font-black">{me.rank}</span>
+          {/* 0こ のときは順位をつけない（全員同率になってしまうため） */}
+          <span className="w-7 text-center font-maru text-lg font-black">{me.total > 0 ? me.rank : '−'}</span>
           <Avatar name={me.nickname} color={team(me.teamId)?.color ?? '#6B5F55'} url={urlOf.get(me.userId)} size={32} />
           <div className="flex grow flex-col">
             <span className="text-sm font-bold">{me.nickname}（あなた）</span>
             <span className="text-xs text-muted">
               {team(me.teamId)?.name}
-              {tenth && `・10位まであと${Math.max(1, tenth.total - me.total)}こ`}
+              {`・10位まであと${need}こ`}
             </span>
           </div>
           <span className="font-maru text-lg font-black">
