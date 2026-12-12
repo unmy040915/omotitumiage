@@ -7,20 +7,28 @@ import { Feed } from './feed'
 
 export default async function HomePage({ searchParams }: { searchParams: Promise<{ user?: string }> }) {
   const { user } = await searchParams
-  const userId = user && /^[0-9a-f-]{36}$/i.test(user) ? user : null
   const me = await getMe()
-  const [teams, feed] = await Promise.all([getTeams(), getFeed({ userId, meId: me.id })])
+  const supabase = await createClient()
 
+  // 絞り込み：存在しない人の ID なら絞り込まない
+  let userId: string | null = null
   let filter: { nickname: string; total: number; count: number } | null = null
-  if (userId) {
-    const supabase = await createClient()
-    const [{ data: prof }, { data: rank }] = await Promise.all([
-      supabase.from('profiles').select('nickname').eq('id', userId).maybeSingle(),
-      supabase.rpc('user_ranking', { p_period: 'all' }),
+  if (user && /^[0-9a-f-]{36}$/i.test(user)) {
+    const [{ data: prof }, { data: theirs }] = await Promise.all([
+      supabase.from('profiles').select('nickname').eq('id', user).maybeSingle(),
+      // フィードに出ている投稿と数を合わせる（削除済みは数えない）
+      supabase.from('posts').select('mochi_points').eq('user_id', user).is('deleted_at', null),
     ])
-    const r = (rank ?? []).find((x: { user_id: string }) => x.user_id === userId)
-    filter = { nickname: prof?.nickname ?? '', total: Number(r?.total ?? 0), count: Number(r?.post_count ?? 0) }
+    if (prof) {
+      userId = user
+      filter = {
+        nickname: prof.nickname,
+        total: (theirs ?? []).reduce((sum, p) => sum + p.mochi_points, 0),
+        count: (theirs ?? []).length,
+      }
+    }
   }
+  const [teams, feed] = await Promise.all([getTeams(), getFeed({ userId, meId: me.id })])
 
   return (
     <main className="flex min-h-dvh flex-col">

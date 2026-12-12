@@ -30,6 +30,7 @@ export function Feed({
   const [fresh, setFresh] = useState(0)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState(false)
+  const [refreshError, setRefreshError] = useState(false)
   const [, startTransition] = useTransition()
   const sentinel = useRef<HTMLDivElement>(null)
   const teamOf = (id: number) => teams.find((t) => t.id === id)
@@ -46,19 +47,32 @@ export function Feed({
   useEffect(() => {
     if (userId) return
     const supabase = createClient()
-    const ch = supabase
-      .channel('posts-feed')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'posts' }, (payload: { new: unknown }) => {
-        if ((payload.new as { user_id?: string }).user_id !== meId) setFresh((n) => n + 1)
-      })
-      .subscribe()
+    let ch: ReturnType<typeof supabase.channel> | null = null
+    let cancelled = false
+    ;(async () => {
+      // ログインのトークンを渡してから購読する。渡さないと RLS で投稿が見えず、通知が届かない
+      const { data } = await supabase.auth.getSession()
+      if (cancelled) return
+      if (data.session) await supabase.realtime.setAuth(data.session.access_token)
+      if (cancelled) return
+      ch = supabase
+        .channel(`posts-feed-${Math.random().toString(36).slice(2)}`)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'posts' }, (payload: { new: unknown }) => {
+          if ((payload.new as { user_id?: string }).user_id !== meId) setFresh((n) => n + 1)
+        })
+        .subscribe()
+    })()
     return () => {
-      supabase.removeChannel(ch)
+      cancelled = true
+      if (ch) supabase.removeChannel(ch)
     }
   }, [userId, meId])
 
+  // 読み込み中かどうかは ref で持つ（state だと二重に読み込むことがある）
+  const busy = useRef(false)
   const loadMore = useCallback(async () => {
-    if (!cursor || loading) return
+    if (!cursor || busy.current) return
+    busy.current = true
     setLoading(true)
     setLoadError(false)
     try {
@@ -68,49 +82,66 @@ export function Feed({
     } catch {
       setLoadError(true)
     } finally {
+      busy.current = false
       setLoading(false)
     }
-  }, [cursor, loading, userId])
+  }, [cursor, userId])
 
   useEffect(() => {
     const el = sentinel.current
-    if (!el) return
+    // 失敗したあとは自動で読み直さない（ずっと失敗し続けるのを防ぐ）。ボタンで読み直す
+    if (!el || !cursor || loadError) return
     const io = new IntersectionObserver((es) => es[0].isIntersecting && loadMore(), { rootMargin: '300px' })
     io.observe(el)
     return () => io.disconnect()
-  }, [loadMore])
+  }, [loadMore, cursor, loadError])
 
   async function showFresh() {
-    setFresh(0)
     window.scrollTo({ top: 0, behavior: 'smooth' })
-    const res = await loadFeed(null, null)
-    setPosts(res.posts)
-    setCursor(res.nextCursor)
+    try {
+      const res = await loadFeed(null, null)
+      setFresh(0)
+      setPosts(res.posts)
+      setCursor(res.nextCursor)
+      setLoadError(false)
+    } catch {
+      setRefreshError(true)
+    }
   }
 
+  // 送信中のいいねは、連打されても重ねて送らない（順番が入れ替わって食い違うのを防ぐ）
+  const liking = useRef(new Set<number>())
   function toggleLike(p: FeedPost) {
+    if (liking.current.has(p.id)) return
+    liking.current.add(p.id)
     const on = !p.likedByMe
     const apply = (liked: boolean) =>
       setPosts((list) => list.map((x) => (x.id === p.id ? { ...x, likedByMe: liked, likes: x.likes + (liked === x.likedByMe ? 0 : liked ? 1 : -1) } : x)))
     apply(on)
     startTransition(async () => {
       const res = await setLike(p.id, on).catch(() => ({ ok: false }))
+      liking.current.delete(p.id)
       if (!res.ok) apply(!on)
     })
   }
 
   return (
     <>
-      <div className="sticky top-[76px] z-20 flex flex-col gap-3 px-5">
+      <div className="sticky top-[72px] z-20 flex flex-col gap-3 px-5">
         {fresh > 0 && !userId && (
           <button
             type="button"
-            onClick={showFresh}
+            onClick={() => { setRefreshError(false); showFresh() }}
             className="flex h-9 cursor-pointer items-center gap-1.5 self-center rounded-full border-0 bg-ink px-4 text-[13px] font-bold text-white shadow-[0_4px_12px_rgba(42,36,32,0.2)]"
           >
             <IconArrowUp />
             新しい投稿が{fresh}件あります
           </button>
+        )}
+        {refreshError && (
+          <p role="alert" className="m-0 self-center rounded-full bg-[#FBE7E2] px-3.5 py-1.5 text-xs font-bold text-danger">
+            読み込めませんでした。もう一度お試しください
+          </p>
         )}
         {filter && (
           <div className="card mb-1 flex items-center gap-2.5 rounded-2xl py-2.5 pr-1 pl-3">
@@ -128,9 +159,15 @@ export function Feed({
       <div className="flex grow flex-col gap-3 px-5 pt-1 pb-[110px]">
         {posts.length === 0 && (
           <p className="mt-10 text-center text-sm leading-[1.8] text-muted">
-            まだ投稿がありません。
-            <br />
-            右下の ＋ から、最初のおもちを積み上げよう！
+            {userId ? (
+              'この人の投稿はまだありません。'
+            ) : (
+              <>
+                まだ投稿がありません。
+                <br />
+                右下の ＋ から、最初のおもちを積み上げよう！
+              </>
+            )}
           </p>
         )}
         {posts.map((p) => {

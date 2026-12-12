@@ -38,12 +38,12 @@ export const getMe = cache(async (): Promise<Me> => {
   }
 })
 
-/** 非公開バケットの画像に、1時間だけ使える URL を付ける */
+/** 非公開バケットの画像に、6時間だけ使える URL（ホームを開きっぱなしでも切れにくいように） を付ける */
 export async function signUrls(bucket: 'avatars' | 'post-images', paths: (string | null)[]): Promise<(string | null)[]> {
   const want = [...new Set(paths.filter((p): p is string => !!p))]
   if (want.length === 0) return paths.map(() => null)
   const supabase = await createClient()
-  const { data } = await supabase.storage.from(bucket).createSignedUrls(want, 3600)
+  const { data } = await supabase.storage.from(bucket).createSignedUrls(want, 60 * 60 * 6)
   const map = new Map((data ?? []).map((d) => [d.path, d.signedUrl]))
   return paths.map((p) => (p ? (map.get(p) ?? null) : null))
 }
